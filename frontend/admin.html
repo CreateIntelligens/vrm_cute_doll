@@ -918,6 +918,34 @@ curl -X POST http://localhost:5456/api/reset-expression</pre>
     </div><!-- /container -->
 
     <script>
+        // 管理 API 需帶 X-Admin-Token；token 存在本機瀏覽器，401 時重新詢問
+        (function () {
+            const KEY = 'vrmAdminToken';
+            const nativeFetch = window.fetch.bind(window);
+            const getToken = () => { try { return localStorage.getItem(KEY) || ''; } catch (e) { return ''; } };
+            const askToken = () => {
+                const t = window.prompt('請輸入管理員 Token（ADMIN_TOKEN）');
+                if (t) { try { localStorage.setItem(KEY, t.trim()); } catch (e) {} }
+                return t ? t.trim() : '';
+            };
+            window.fetch = async function (input, init = {}) {
+                const url = typeof input === 'string' ? input : input.url;
+                const isApi = new URL(url, location.href).pathname.startsWith('/api/');
+                if (!isApi) return nativeFetch(input, init);
+                const send = (token) => {
+                    const headers = new Headers(init.headers || {});
+                    if (token) headers.set('X-Admin-Token', token);
+                    return nativeFetch(input, { ...init, headers });
+                };
+                let res = await send(getToken());
+                if (res.status === 401) {
+                    const token = askToken();
+                    if (token) res = await send(token);
+                }
+                return res;
+            };
+        })();
+
         async function withLock(btn, fn) {
             if (btn && btn.disabled) return;
             if (btn) btn.disabled = true;

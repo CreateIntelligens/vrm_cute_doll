@@ -1,5 +1,7 @@
 import os
 import json
+import html
+import hmac
 import asyncio
 from typing import List, Optional
 from pathlib import Path
@@ -42,6 +44,35 @@ BASE_DIR = Path("/app")
 VRM_DIR = BASE_DIR / "vrm"
 UPLOADS_DIR = BASE_DIR / "uploads"
 FRONTEND_DIR = BASE_DIR / "frontend"
+
+# 管理 API 驗證：所有會改變狀態的 /api/* 請求都需帶 X-Admin-Token（未設定則一律拒絕）
+ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
+if not ADMIN_TOKEN:
+    print("⚠️ ADMIN_TOKEN 未設定，所有管理 API 將被拒絕")
+
+# 不需驗證的唯讀端點（vrm.html 顯示頁與 OAuth 回調使用）
+PUBLIC_API_GETS = {
+    "/api/vrm/list", "/api/vrm/current", "/api/vrm/config",
+    "/api/animations/list", "/api/animations/config",
+    "/api/tts/config", "/api/tts/indextts-characters",
+    "/api/youtube/oauth-callback",
+}
+
+def safe_filename(filename: Optional[str], ext: str) -> str:
+    """只接受單純檔名（不含路徑、控制字元），且副檔名必須為 ext"""
+    name = (filename or "").strip()
+    if (not name or name != Path(name).name or "/" in name or "\\" in name
+            or name.startswith(".") or any(ord(c) < 32 for c in name)
+            or not name.lower().endswith(ext) or len(name) <= len(ext)):
+        raise HTTPException(status_code=400, detail="無效的檔名")
+    return name
+
+def resolve_inside(base: Path, name: str) -> Path:
+    """確保最終路徑仍在 base 目錄內"""
+    target = (base / name).resolve()
+    if target.parent != base.resolve():
+        raise HTTPException(status_code=400, detail="無效的檔名")
+    return target
 
 # 確保目錄存在
 VRM_DIR.mkdir(exist_ok=True)
@@ -250,13 +281,23 @@ async def lifespan(app: FastAPI):
 
 # ============= FastAPI 應用初始化 =============
 
-app = FastAPI(title="VRM Agent API", lifespan=lifespan)
+app = FastAPI(title="VRM Agent API", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+@app.middleware("http")
+async def require_admin_token(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/") and request.method != "OPTIONS":
+        if not (request.method in ("GET", "HEAD") and path in PUBLIC_API_GETS):
+            token = request.headers.get("x-admin-token", "")
+            if not ADMIN_TOKEN or not hmac.compare_digest(token.encode(), ADMIN_TOKEN.encode()):
+                return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+    return await call_next(request)
 
 # CORS 設定
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -427,10 +468,8 @@ async def upload_vrm(file: UploadFile = File(...)):
     """上傳 VRM 檔案"""
     global vrm_config
 
-    if not file.filename.endswith('.vrm'):
-        raise HTTPException(status_code=400, detail="Only .vrm files are allowed")
-
-    file_path = UPLOADS_DIR / file.filename
+    filename = safe_filename(file.filename, ".vrm")
+    file_path = resolve_inside(UPLOADS_DIR, filename)
 
     # 保存檔案
     with open(file_path, "wb") as buffer:
@@ -439,9 +478,9 @@ async def upload_vrm(file: UploadFile = File(...)):
 
     # 創建新模型對象
     new_model = {
-        "id": f"user_{file.filename[:-4]}",  # 移除 .vrm 扩展名
-        "name": file.filename,
-        "path": f"/uploads/{file.filename}",
+        "id": f"user_{filename[:-4]}",  # 移除 .vrm 扩展名
+        "name": filename,
+        "path": f"/uploads/{filename}",
         "type": "uploaded"
     }
 
@@ -452,7 +491,7 @@ async def upload_vrm(file: UploadFile = File(...)):
     if not any(m["path"] == new_model["path"] for m in vrm_config["userModels"]):
         vrm_config["userModels"].append(new_model)
         save_config(vrm_config)
-        print(f"📦 New VRM model added: {file.filename}")
+        print(f"📦 New VRM model added: {filename}")
 
     return {
         "success": True,
@@ -469,8 +508,8 @@ async def delete_vrm(vrm_info: VRMInfo):
         raise HTTPException(status_code=400, detail="Cannot delete default models")
 
     # 2. 查找文件
-    file_name = vrm_info.name
-    file_path = UPLOADS_DIR / file_name
+    file_name = safe_filename(vrm_info.name, ".vrm")
+    file_path = resolve_inside(UPLOADS_DIR, file_name)
 
     if not file_path.exists():
         # 如果文件不存在但配置中有，也應該清理配置
@@ -552,8 +591,8 @@ async def update_tts_config(config: TTSConfig):
     if config.edgetts:
         tts_config["edgetts"] = config.edgetts
     if config.indextts:
-        # merge 而非覆蓋，保留 server_url（由 .env 決定，前端不應覆寫）
-        tts_config["indextts"].update(config.indextts)
+        # merge 而非覆蓋，保留 server_url（由 .env 決定，前端不應覆寫，否則可被用來 SSRF 掃內網）
+        tts_config["indextts"].update({k: v for k, v in config.indextts.items() if k != "server_url"})
     return {"success": True, "config": tts_config}
 
 # ============= TTS Speech APIs =============
@@ -660,14 +699,13 @@ async def upload_animation(file: UploadFile = File(...)):
     """上傳動畫檔案"""
     global vrm_config
 
-    if not file.filename.endswith('.vrma'):
-        raise HTTPException(status_code=400, detail="Only .vrma files are allowed")
+    filename = safe_filename(file.filename, ".vrma")
 
     # 確保動畫目錄存在
     animations_dir = UPLOADS_DIR / "animations"
     animations_dir.mkdir(exist_ok=True)
 
-    file_path = animations_dir / file.filename
+    file_path = resolve_inside(animations_dir, filename)
 
     # 保存檔案
     with open(file_path, "wb") as buffer:
@@ -675,11 +713,11 @@ async def upload_animation(file: UploadFile = File(...)):
         buffer.write(content)
 
     # 創建動畫資訊
-    animation_id = f"user_{file.filename[:-5]}"  # 移除 .vrma 擴展名
+    animation_id = f"user_{filename[:-5]}"  # 移除 .vrma 擴展名
     animation_info = {
         "id": animation_id,
-        "name": file.filename[:-5],  # 顯示名稱（不含擴展名）
-        "path": f"/uploads/animations/{file.filename}",
+        "name": filename[:-5],  # 顯示名稱（不含擴展名）
+        "path": f"/uploads/animations/{filename}",
         "type": "uploaded"
     }
 
@@ -722,7 +760,7 @@ async def delete_animation(animation_data: dict):
             vrm_config["selectedMotionIds"].remove(animation_id)
 
         # 刪除實際文件
-        file_path = UPLOADS_DIR / "animations" / animation_path.split('/')[-1]
+        file_path = resolve_inside(UPLOADS_DIR / "animations", safe_filename(animation_path.split('/')[-1], ".vrma"))
         if file_path.exists():
             file_path.unlink()
             print(f"🗑️ Deleted animation file: {file_path}")
@@ -962,7 +1000,7 @@ async def youtube_oauth_callback(code: str = None, state: str = None, error: str
     """Google OAuth 回調，儲存 token 後顯示結果頁"""
     fail_html = lambda msg: HTMLResponse(f"""
     <html><body style="font-family:sans-serif;padding:40px;text-align:center">
-    <h2>❌ 授權失敗</h2><p>{msg}</p>
+    <h2>❌ 授權失敗</h2><p>{html.escape(str(msg))}</p>
     <script>setTimeout(()=>window.close(),3000)</script>
     </body></html>""")
 
