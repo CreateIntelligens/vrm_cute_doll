@@ -918,29 +918,42 @@ curl -X POST http://localhost:5456/api/reset-expression</pre>
     </div><!-- /container -->
 
     <script>
-        // 管理 API 需帶 X-Admin-Token；token 存在本機瀏覽器，401 時重新詢問
+        // 管理 API 以 ADMIN_TOKEN 換取 1 小時有效的 session；瀏覽器只保存 session，過期或 401 時重新詢問
         (function () {
-            const KEY = 'vrmAdminToken';
+            const KEY = 'vrmAdminSession';
             const nativeFetch = window.fetch.bind(window);
-            const getToken = () => { try { return localStorage.getItem(KEY) || ''; } catch (e) { return ''; } };
-            const askToken = () => {
-                const t = window.prompt('請輸入管理員 Token（ADMIN_TOKEN）');
-                if (t) { try { localStorage.setItem(KEY, t.trim()); } catch (e) {} }
-                return t ? t.trim() : '';
+            try { localStorage.removeItem('vrmAdminToken'); } catch (e) {}
+            const getSession = () => {
+                try {
+                    const v = JSON.parse(localStorage.getItem(KEY) || 'null');
+                    return v && v.exp * 1000 > Date.now() ? v.session : '';
+                } catch (e) { return ''; }
             };
+            let pending = null;
+            const login = () => pending || (pending = (async () => {
+                const t = (window.prompt('請輸入管理員 Token（登入後 1 小時內有效）') || '').trim();
+                if (!t) return '';
+                const res = await nativeFetch('/api/auth/login', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: t })
+                });
+                if (!res.ok) { window.alert('Token 錯誤，請確認後再試一次'); return ''; }
+                const d = await res.json();
+                try { localStorage.setItem(KEY, JSON.stringify({ session: d.session, exp: d.expires_at })); } catch (e) {}
+                return d.session;
+            })().finally(() => { pending = null; }));
             window.fetch = async function (input, init = {}) {
                 const url = typeof input === 'string' ? input : input.url;
-                const isApi = new URL(url, location.href).pathname.startsWith('/api/');
-                if (!isApi) return nativeFetch(input, init);
-                const send = (token) => {
+                const path = new URL(url, location.href).pathname;
+                if (!path.startsWith('/api/') || path === '/api/auth/login') return nativeFetch(input, init);
+                const send = (session) => {
                     const headers = new Headers(init.headers || {});
-                    if (token) headers.set('X-Admin-Token', token);
+                    if (session) headers.set('X-Session', session);
                     return nativeFetch(input, { ...init, headers });
                 };
-                let res = await send(getToken());
+                let res = await send(getSession());
                 if (res.status === 401) {
-                    const token = askToken();
-                    if (token) res = await send(token);
+                    const session = await login();
+                    if (session) res = await send(session);
                 }
                 return res;
             };

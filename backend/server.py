@@ -2,6 +2,8 @@ import os
 import json
 import html
 import hmac
+import time
+import hashlib
 import asyncio
 from typing import List, Optional
 from pathlib import Path
@@ -283,15 +285,39 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="VRM Agent API", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
+# 瀏覽器以 ADMIN_TOKEN 換取 1 小時有效的 session（以 ADMIN_TOKEN 簽章，換掉 ADMIN_TOKEN 即全部失效）；
+# 程式之間的呼叫（weather 播報）仍直接帶 X-Admin-Token
+SESSION_TTL = 3600
+
+def _session_sig(exp: int) -> str:
+    return hmac.new(ADMIN_TOKEN.encode(), f"session:{exp}".encode(), hashlib.sha256).hexdigest()
+
+def is_authorized(request: Request) -> bool:
+    if not ADMIN_TOKEN:
+        return False
+    token = request.headers.get("x-admin-token", "")
+    if token and hmac.compare_digest(token.encode(), ADMIN_TOKEN.encode()):
+        return True
+    exp, _, sig = request.headers.get("x-session", "").partition(".")
+    return exp.isdigit() and int(exp) > time.time() and hmac.compare_digest(sig, _session_sig(int(exp)))
+
 @app.middleware("http")
 async def require_admin_token(request: Request, call_next):
     path = request.url.path
-    if path.startswith("/api/") and request.method != "OPTIONS":
+    if path.startswith("/api/") and request.method != "OPTIONS" and path != "/api/auth/login":
         if not (request.method in ("GET", "HEAD") and path in PUBLIC_API_GETS):
-            token = request.headers.get("x-admin-token", "")
-            if not ADMIN_TOKEN or not hmac.compare_digest(token.encode(), ADMIN_TOKEN.encode()):
+            if not is_authorized(request):
                 return JSONResponse({"detail": "Unauthorized"}, status_code=401)
     return await call_next(request)
+
+@app.post("/api/auth/login")
+async def auth_login(data: dict):
+    """以 ADMIN_TOKEN 換取 1 小時有效的 session"""
+    token = str(data.get("token", ""))
+    if not ADMIN_TOKEN or not hmac.compare_digest(token.encode(), ADMIN_TOKEN.encode()):
+        raise HTTPException(status_code=401, detail="Token 錯誤")
+    exp = int(time.time()) + SESSION_TTL
+    return {"session": f"{exp}.{_session_sig(exp)}", "expires_at": exp}
 
 # CORS 設定
 app.add_middleware(
